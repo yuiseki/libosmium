@@ -49,13 +49,16 @@ DEALINGS IN THE SOFTWARE.
 #include <osmium/version.hpp>
 
 #include <cassert>
+#include <condition_variable>
 #include <cstddef>
 #include <exception>
 #include <functional>
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace osmium {
@@ -130,8 +133,77 @@ namespace osmium {
                 closed = 2  // close() called successfully
             } m_status = status::okay;
 
-            // Has the header already bin written to the file?
+            // Has the header already been written to the file?
             bool m_header_written = false;
+
+            // Encode thread: exclusively calls do_write(). The foreground
+            // submits buffers via submit_for_encoding() and never calls
+            // do_write() directly.
+            osmium::memory::Buffer m_encode_buffer{};
+            std::mutex m_encode_mutex;
+            std::condition_variable m_encode_cv;
+            bool m_encode_pending{false};
+            bool m_encode_shutdown{false};
+            std::exception_ptr m_encode_exception{};
+            std::thread m_encode_thread;
+
+            void encode_loop() noexcept {
+                try {
+                    while (true) {
+                        osmium::memory::Buffer buf;
+                        {
+                            std::unique_lock<std::mutex> lock{m_encode_mutex};
+                            m_encode_cv.wait(lock, [this]{
+                                return m_encode_pending || m_encode_shutdown;
+                            });
+                            if (!m_encode_pending) {
+                                break;
+                            }
+                            buf = std::move(m_encode_buffer);
+                            m_encode_pending = false;
+                        }
+                        m_encode_cv.notify_one();
+                        do_write(std::move(buf));
+                    }
+                } catch (...) {
+                    try {
+                        std::unique_lock<std::mutex> lock{m_encode_mutex};
+                        m_encode_exception = std::current_exception();
+                        m_encode_pending = false;
+                        m_encode_shutdown = true;
+                        lock.unlock();
+                        m_encode_cv.notify_all();
+                    } catch (...) { // NOLINT(bugprone-empty-catch)
+                    }
+                }
+            }
+
+            // Must be called with m_encode_mutex held.
+            void check_encode_exception_locked() {
+                if (m_encode_exception) {
+                    std::rethrow_exception(m_encode_exception);
+                }
+            }
+
+            void check_encode_exception() {
+                std::lock_guard<std::mutex> lock{m_encode_mutex};
+                check_encode_exception_locked();
+            }
+
+            void submit_for_encoding(osmium::memory::Buffer&& buffer) {
+                if (!buffer || buffer.committed() == 0) {
+                    return;
+                }
+                std::unique_lock<std::mutex> lock{m_encode_mutex};
+                m_encode_cv.wait(lock, [this]{
+                    return !m_encode_pending || m_encode_shutdown;
+                });
+                check_encode_exception_locked();
+                m_encode_buffer = std::move(buffer);
+                m_encode_pending = true;
+                lock.unlock();
+                m_encode_cv.notify_one();
+            }
 
             // This function will run in a separate thread.
             static void write_thread(detail::future_string_queue_type& output_queue,
@@ -164,20 +236,15 @@ namespace osmium {
                 }
             }
 
-            void do_flush() {
-                if (!m_header_written) {
-                    write_header();
-                }
-                if (m_notification) {
-                    osmium::thread::check_for_exception(m_write_future);
-                }
+            void flush_item_buffer() {
+                // Flush the internal item-level buffer to the encode queue.
+                // Must only be called from the foreground thread.
                 if (m_buffer && m_buffer.committed() > 0) {
-                    osmium::memory::Buffer buffer{m_buffer_size,
-                                                  osmium::memory::Buffer::auto_grow::no};
+                    osmium::memory::Buffer buf{m_buffer_size,
+                                               osmium::memory::Buffer::auto_grow::no};
                     using std::swap;
-                    swap(m_buffer, buffer);
-
-                    m_output->write_buffer(std::move(buffer));
+                    swap(m_buffer, buf);
+                    submit_for_encoding(std::move(buf));
                 }
             }
 
@@ -188,6 +255,10 @@ namespace osmium {
                 }
 
                 try {
+                    if (m_notification) {
+                        osmium::thread::check_for_exception(m_write_future);
+                    }
+                    check_encode_exception();
                     func(std::forward<TArgs>(args)...);
                 } catch (...) {
                     m_status = status::error;
@@ -223,7 +294,28 @@ namespace osmium {
             void do_close() {
                 if (m_status == status::okay) {
                     ensure_cleanup([&]() {
-                        do_write(std::move(m_buffer));
+                        // Flush any remaining item-level writes to encode queue.
+                        flush_item_buffer();
+                        // Wait for any in-flight buffer to leave the pending
+                        // slot, then signal the encode thread to shut down.
+                        {
+                            std::unique_lock<std::mutex> lock{m_encode_mutex};
+                            m_encode_cv.wait(lock, [this]{
+                                return !m_encode_pending || m_encode_shutdown;
+                            });
+                            m_encode_shutdown = true;
+                        }
+                        m_encode_cv.notify_one();
+                        // Join before checking for exceptions: the encode
+                        // thread may still be in do_write() when the pending
+                        // slot clears, so m_encode_exception is only
+                        // guaranteed to be set after the thread exits.
+                        m_encode_thread.join();
+                        check_encode_exception();
+                        // Only reached if there was no encode error.
+                        if (!m_header_written) {
+                            write_header();
+                        }
                         m_output->write_end();
                         m_status = status::closed;
                         detail::add_end_of_data_to_queue(m_output_queue);
@@ -287,6 +379,8 @@ namespace osmium {
                 std::promise<std::size_t> write_promise;
                 m_write_future = write_promise.get_future();
                 m_thread = osmium::thread::thread_handler{write_thread, std::ref(m_output_queue), std::move(compressor), std::move(write_promise), &m_notification};
+
+                m_encode_thread = std::thread{&Writer::encode_loop, this};
             }
 
             template <typename... TArgs>
@@ -310,6 +404,18 @@ namespace osmium {
                     do_close();
                 } catch (...) { // NOLINT(bugprone-empty-catch)
                     // Ignore any exceptions because destructor must not throw.
+                }
+                // Safety net: join encode thread if do_close() exited early.
+                if (m_encode_thread.joinable()) {
+                    try {
+                        {
+                            std::lock_guard<std::mutex> lock{m_encode_mutex};
+                            m_encode_shutdown = true;
+                        }
+                        m_encode_cv.notify_one();
+                        m_encode_thread.join();
+                    } catch (...) { // NOLINT(bugprone-empty-catch)
+                    }
                 }
             }
 
@@ -347,7 +453,7 @@ namespace osmium {
              */
             void flush() {
                 ensure_cleanup([&]() {
-                    do_flush();
+                    flush_item_buffer();
                 });
             }
 
@@ -361,8 +467,9 @@ namespace osmium {
              */
             void operator()(osmium::memory::Buffer&& buffer) {
                 ensure_cleanup([&]() {
-                    do_flush();
-                    do_write(std::move(buffer));
+                    // Flush internal item buffer first to preserve ordering.
+                    flush_item_buffer();
+                    submit_for_encoding(std::move(buffer));
                 });
             }
 
@@ -382,7 +489,11 @@ namespace osmium {
                     try {
                         m_buffer.push_back(item);
                     } catch (const osmium::buffer_is_full&) {
-                        do_flush();
+                        osmium::memory::Buffer buf{m_buffer_size,
+                                                   osmium::memory::Buffer::auto_grow::no};
+                        using std::swap;
+                        swap(m_buffer, buf);
+                        submit_for_encoding(std::move(buf));
                         m_buffer.push_back(item);
                     }
                 });
