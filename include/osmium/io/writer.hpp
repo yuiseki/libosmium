@@ -48,6 +48,8 @@ DEALINGS IN THE SOFTWARE.
 #include <osmium/util/config.hpp>
 #include <osmium/version.hpp>
 
+#include <pthread.h>
+
 #include <cassert>
 #include <condition_variable>
 #include <cstddef>
@@ -148,6 +150,7 @@ namespace osmium {
             std::thread m_encode_thread;
 
             void encode_loop() noexcept {
+                pthread_setname_np(pthread_self(), "osmium_encode");
                 try {
                     while (true) {
                         osmium::memory::Buffer buf;
